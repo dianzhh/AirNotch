@@ -1,0 +1,15 @@
+# SwiftPM & local build outputs
+.build/
+build/
+dist/
+.swiftpm/
+
+# macOS metadata
+.DS_Store
+*.dmg
+*.zip
+
+# Xcode (if opened in Xcode)
+*.xcodeproj
+xcuserdata/
+DerivedData/

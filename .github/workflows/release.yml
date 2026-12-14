@@ -1,0 +1,131 @@
+name: Build & Release AirNotch
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Optional tag to create & publish a Release (e.g. v1.0.0). Leave empty for build-only check.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: macOS Apple Silicon (arm64) Build
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version string
+        id: meta
+        shell: zsh {0}
+        run: |
+          RAW_TAG=""
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.tag_name }}" ]]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+          fi
+
+          if [[ -n "$RAW_TAG" ]]; then
+            CLEAN_VER="${RAW_TAG#v}"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+            echo "version=$CLEAN_VER" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+            echo "version=1.0.0-dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build & bundle AirNotch.app (arm64)
+        shell: zsh {0}
+        env:
+          AIRNOTCH_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p "$PWD/dist"
+          zsh Scripts/build_and_install.sh "$PWD/dist/AirNotch.app"
+          codesign --verify --deep --strict "$PWD/dist/AirNotch.app"
+
+      - name: Package DMG, ZIP & SHA256 checksums
+        shell: zsh {0}
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          ZIP_NAME="AirNotch-v${VER}-macOS-arm64.zip"
+          DMG_NAME="AirNotch-v${VER}-macOS-arm64.dmg"
+
+          # Preserve macOS bundle permissions & signatures with ditto
+          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/AirNotch.app" "$PWD/dist/${ZIP_NAME}"
+
+          # Build drag-to-Applications DMG
+          mkdir -p "$PWD/dist/dmg_stage"
+          cp -R "$PWD/dist/AirNotch.app" "$PWD/dist/dmg_stage/AirNotch.app"
+          ln -s /Applications "$PWD/dist/dmg_stage/Applications"
+          hdiutil create \
+            -volname "AirNotch" \
+            -srcfolder "$PWD/dist/dmg_stage" \
+            -ov -format UDZO \
+            "$PWD/dist/${DMG_NAME}"
+          rm -rf "$PWD/dist/dmg_stage"
+
+          cd "$PWD/dist"
+          shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirNotch-macOS-arm64-${{ steps.meta.outputs.version }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_release == 'true'
+        shell: zsh {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+
+          cat > "$PWD/dist/RELEASE_NOTES.md" <<EOF
+          ## AirNotch ${TAG} (Apple Silicon · macOS 14.0+)
+
+          ### 安装说明 / Installation
+          1. 下载下方 **\`AirNotch-v${VER}-macOS-arm64.dmg\`**（或 \`.zip\`），将 **\`AirNotch.app\`** 拖入 \`/Applications\`（应用程序）目录。
+          2. 由于构建包采用开源 Ad-hoc 签名（未绑定付费 Apple Developer ID 公证），首次从浏览器下载打开前请在终端执行一次以下命令清除下载隔离标记：
+             \`\`\`zsh
+             xattr -cr /Applications/AirNotch.app
+             open /Applications/AirNotch.app
+             \`\`\`
+          3. 再次双击 \`/Applications/AirNotch.app\`（或点击展开刘海右上角「设置」）即可打开偏好设置。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$PWD/dist/AirNotch-v${VER}-macOS-arm64.dmg" \
+              "$PWD/dist/AirNotch-v${VER}-macOS-arm64.zip" \
+              "$PWD/dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$PWD/dist/AirNotch-v${VER}-macOS-arm64.dmg" \
+              "$PWD/dist/AirNotch-v${VER}-macOS-arm64.zip" \
+              "$PWD/dist/SHA256SUMS.txt" \
+              --title "AirNotch ${TAG}" \
+              --notes-file "$PWD/dist/RELEASE_NOTES.md" \
+              --generate-notes
+          fi
