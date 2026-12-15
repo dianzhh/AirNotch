@@ -143,6 +143,7 @@ struct NotchRootView: View {
         .padding(.top, NotchGeometry.topOverhang)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .ignoresSafeArea(.all)
+        .environment(\.colorScheme, .dark)
     }
 
     private var isSneakPeek: Bool {
@@ -680,6 +681,9 @@ struct NotchRootView: View {
     private func tabButton(_ tab: NotchTab, icon: String, badge: String?) -> some View {
         let selected = (controller.activeTab == tab)
         return Button {
+            if tab == .shelf {
+                ShelfManager.shared.pruneMissingFiles()
+            }
             withAnimation(.easeInOut(duration: 0.15)) {
                 controller.activeTab = tab
             }

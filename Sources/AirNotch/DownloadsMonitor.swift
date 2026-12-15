@@ -119,12 +119,17 @@ final class DownloadsMonitor: ObservableObject {
             if fileType == .typeRegular && size == 0 {
                 continue
             }
-            let modDate = (attrs[.modificationDate] as? Date) ?? Date()
-            // Ignore stale files modified more than 60s ago
-            guard Date().timeIntervalSince(modDate) < 60 else { continue }
 
-            if newestCandidate == nil || modDate > newestCandidate!.modDate {
-                newestCandidate = (fileURL, modDate, size)
+            // Use macOS directory-addition timestamp rather than file mtime!
+            // Many HTTP servers / archives stamp downloaded files with historical Last-Modified mtimes (days/months old).
+            let addedDate = (try? fileURL.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate
+            if let added = addedDate, Date().timeIntervalSince(added) > 180 {
+                continue
+            }
+            let rankDate = addedDate ?? (attrs[.modificationDate] as? Date) ?? Date()
+
+            if newestCandidate == nil || rankDate > newestCandidate!.modDate {
+                newestCandidate = (fileURL, rankDate, size)
             }
         }
 

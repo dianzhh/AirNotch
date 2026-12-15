@@ -81,4 +81,51 @@ enum NotchGeometry {
             topY: topY
         )
     }
+
+    /// Zero-polling on-demand check: returns true when the target screen is in a macOS Fullscreen Space / fullscreen video
+    /// (system Menubar auto-hidden off-screen) or covered by a borderless fullscreen frontmost app window.
+    static func isTargetScreenInFullscreen() -> Bool {
+        guard let screen = targetScreen() else { return false }
+        let sf = screen.frame
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        var hasVisibleMenuBarOnScreen = false
+        var hasBorderlessFullscreenWindow = false
+
+        // Convert Cocoa screen rect to Quartz top-left origin Y if needed (on primary screen Quartz Y=0 is top)
+        let primaryH = NSScreen.screens.first?.frame.height ?? sf.height
+        let quartzScreenMinX = sf.minX
+        let quartzScreenMaxX = sf.maxX
+        let quartzScreenTopY = primaryH - sf.maxY
+
+        for w in list {
+            let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+            let name = w[kCGWindowName as String] as? String ?? ""
+            let layer = w[kCGWindowLayer as String] as? Int ?? 0
+            let pid = w[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat],
+                  let rect = CGRect(dictionaryRepresentation: b as CFDictionary) else {
+                continue
+            }
+
+            let overlapsScreenX = rect.midX >= quartzScreenMinX && rect.midX <= quartzScreenMaxX
+            if owner == "Window Server" && name == "Menubar" && layer == 24 && overlapsScreenX {
+                if rect.origin.y >= quartzScreenTopY - 1.5 && rect.height > 10 {
+                    hasVisibleMenuBarOnScreen = true
+                }
+            }
+
+            if pid == frontPID && pid != myPID && layer == 0 && owner != "Finder" && owner != "Dock" {
+                if rect.width >= sf.width - 2 && rect.height >= sf.height - 2 && abs(rect.origin.y - quartzScreenTopY) <= 2 {
+                    hasBorderlessFullscreenWindow = true
+                }
+            }
+        }
+
+        return !hasVisibleMenuBarOnScreen || hasBorderlessFullscreenWindow
+    }
 }

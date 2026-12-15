@@ -257,6 +257,7 @@ struct NativeMultiFileDragSource<Content: View>: View {
     let urls: [URL]
     let dragPreviewImage: NSImage?
     var onDoubleClick: (() -> Void)? = nil
+    var onDragCompleted: ((Bool) -> Void)? = nil
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -265,7 +266,8 @@ struct NativeMultiFileDragSource<Content: View>: View {
                 MultiFileDragSourceRepresentable(
                     urls: urls,
                     previewImage: dragPreviewImage,
-                    onDoubleClick: onDoubleClick
+                    onDoubleClick: onDoubleClick,
+                    onDragCompleted: onDragCompleted
                 )
             )
     }
@@ -275,12 +277,14 @@ private struct MultiFileDragSourceRepresentable: NSViewRepresentable {
     let urls: [URL]
     let previewImage: NSImage?
     let onDoubleClick: (() -> Void)?
+    let onDragCompleted: ((Bool) -> Void)?
 
     func makeNSView(context: Context) -> MultiFileDragSourceNSView {
         let v = MultiFileDragSourceNSView()
         v.urls = urls
         v.previewImage = previewImage
         v.onDoubleClick = onDoubleClick
+        v.onDragCompleted = onDragCompleted
         return v
     }
 
@@ -288,6 +292,7 @@ private struct MultiFileDragSourceRepresentable: NSViewRepresentable {
         nsView.urls = urls
         nsView.previewImage = previewImage
         nsView.onDoubleClick = onDoubleClick
+        nsView.onDragCompleted = onDragCompleted
     }
 }
 
@@ -295,6 +300,7 @@ private final class MultiFileDragSourceNSView: NSView, NSDraggingSource {
     var urls: [URL] = []
     var previewImage: NSImage?
     var onDoubleClick: (() -> Void)?
+    var onDragCompleted: ((Bool) -> Void)?
     private var mouseDownEvent: NSEvent?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -303,6 +309,16 @@ private final class MultiFileDragSourceNSView: NSView, NSDraggingSource {
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         return .every
+    }
+
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        NotchPanelController.shared.beginOutgoingFileDrag()
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let delivered = (operation != [])
+        onDragCompleted?(delivered)
+        NotchPanelController.shared.endOutgoingFileDrag(delivered: delivered)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -314,8 +330,12 @@ private final class MultiFileDragSourceNSView: NSView, NSDraggingSource {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !urls.isEmpty, let startEvent = mouseDownEvent else { return }
-        let items: [NSDraggingItem] = urls.enumerated().map { idx, url in
+        let validURLs = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if validURLs.count != urls.count {
+            ShelfManager.shared.pruneMissingFiles()
+        }
+        guard !validURLs.isEmpty, let startEvent = mouseDownEvent else { return }
+        let items: [NSDraggingItem] = validURLs.enumerated().map { idx, url in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
             let img = previewImage ?? NSWorkspace.shared.icon(forFile: url.path)
             let size = NSSize(width: 36, height: 36)

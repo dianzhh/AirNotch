@@ -102,6 +102,10 @@ final class ScreenOffManager: ObservableObject {
     private var localMonitor: Any?
     private var globalMonitor: Any?
     private var initialMouseLoc: NSPoint = .zero
+    private var isMouseWakeArmed: Bool = false
+    private var lastObservedMouseLoc: NSPoint = .zero
+    private var lastMouseMoveUptime: TimeInterval = 0
+    private var quiescenceTimer: Timer?
     private var blankTimestamp: TimeInterval = 0
     private var previousFrontApp: NSRunningApplication?
     private var systemAwakeAssertionID: IOPMAssertionID = 0
@@ -149,19 +153,51 @@ final class ScreenOffManager: ObservableObject {
         }
     }
 
-    /// 0.45s debounce after click so releasing mouse button / finger micro-jitter does not re-wake immediately
+    /// Schedules screen-off with intelligent mouse-quiescence stabilization so trailing hand-release motion
+    /// or high-DPI wireless mouse settle jitter never immediately re-wakes the display!
     func scheduleScreenOff(useHardwareSleep: Bool) {
         pendingWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if useHardwareSleep {
-                self.activateHardwareDisplaySleep()
-            } else {
-                self.activateBacklightZeroInstantWake()
+        quiescenceTimer?.invalidate()
+        quiescenceTimer = nil
+
+        if useHardwareSleep {
+            // Mode B (Hardware Display Sleep): WindowServer wakes on any raw HID mouse packet,
+            // so wait until the user's hand has actually finished releasing the mouse (380ms stillness after 0.65s, max 2.5s)
+            // BEFORE firing `pmset displaysleepnow`!
+            let startUptime = ProcessInfo.processInfo.systemUptime
+            var lastLoc = NSEvent.mouseLocation
+            var lastMovedAt = startUptime
+
+            let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] t in
+                guard let self = self else {
+                    t.invalidate()
+                    return
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                let cur = NSEvent.mouseLocation
+                if hypot(cur.x - lastLoc.x, cur.y - lastLoc.y) > 2.0 {
+                    lastLoc = cur
+                    lastMovedAt = now
+                }
+                let elapsed = now - startUptime
+                let quietDuration = now - lastMovedAt
+                if (elapsed >= 0.65 && quietDuration >= 0.38) || elapsed >= 2.50 {
+                    t.invalidate()
+                    self.quiescenceTimer = nil
+                    self.activateHardwareDisplaySleep()
+                }
             }
+            RunLoop.main.add(timer, forMode: .common)
+            quiescenceTimer = timer
+        } else {
+            // Mode A (Backlight 0.0 Instant Wake): Turn off backlight promptly (0.25s after click release),
+            // and absorb trailing hand-release motion until mouse comes to a complete rest!
+            let work = DispatchWorkItem { [weak self] in
+                self?.activateBacklightZeroInstantWake()
+            }
+            pendingWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
-        pendingWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
     /// Mode A: Backlight 0.0 + pitch-black shield -> 0 nit power off, NO macOS lock screen, instant wake on mouse/key!
@@ -182,8 +218,14 @@ final class ScreenOffManager: ObservableObject {
         }
 
         isScreenBlanked = true
-        initialMouseLoc = NSEvent.mouseLocation
-        blankTimestamp = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
+        let startLoc = NSEvent.mouseLocation
+        initialMouseLoc = startLoc
+        isMouseWakeArmed = false
+        lastObservedMouseLoc = startLoc
+        lastMouseMoveUptime = now
+        blankTimestamp = now
+        startMouseQuiescenceArmingTimer()
         let front = NSWorkspace.shared.frontmostApplication
         if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousFrontApp = front
@@ -245,6 +287,9 @@ final class ScreenOffManager: ObservableObject {
     func wakeFromBacklightZero() {
         guard isScreenBlanked else { return }
         isScreenBlanked = false
+        isMouseWakeArmed = false
+        quiescenceTimer?.invalidate()
+        quiescenceTimer = nil
 
         if let local = localMonitor {
             NSEvent.removeMonitor(local)
@@ -303,6 +348,8 @@ final class ScreenOffManager: ObservableObject {
 
     func emergencyRestoreOnExit() {
         pendingWorkItem?.cancel()
+        quiescenceTimer?.invalidate()
+        quiescenceTimer = nil
         if isScreenBlanked {
             restoreSavedBrightness()
             NSCursor.unhide()
@@ -310,17 +357,45 @@ final class ScreenOffManager: ObservableObject {
         releaseSystemAwakeAssertion()
     }
 
-    private func shouldWake(for event: NSEvent) -> Bool {
-        // Ignore micro-events within first 0.25s of blanking
-        guard ProcessInfo.processInfo.systemUptime - blankTimestamp > 0.25 else {
-            return false
+    /// Short-lived post-blanking detector that absorbs trailing hand/mouse-release motion and arms mouse-move wake
+    /// ONLY once the mouse has genuinely settled stationary for 450ms (after an initial 1.1s grace window), then stops itself (0% CPU).
+    private func startMouseQuiescenceArmingTimer() {
+        quiescenceTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.10, repeats: true) { [weak self] t in
+            guard let self = self, self.isScreenBlanked else {
+                t.invalidate()
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            let cur = NSEvent.mouseLocation
+            if hypot(cur.x - self.lastObservedMouseLoc.x, cur.y - self.lastObservedMouseLoc.y) > 1.8 {
+                self.lastObservedMouseLoc = cur
+                self.lastMouseMoveUptime = now
+            }
+            let totalBlanked = now - self.blankTimestamp
+            let quietFor = now - self.lastMouseMoveUptime
+            if (totalBlanked >= 1.10 && quietFor >= 0.45) || totalBlanked >= 4.0 {
+                self.initialMouseLoc = cur
+                self.isMouseWakeArmed = true
+                t.invalidate()
+                self.quiescenceTimer = nil
+            }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        quiescenceTimer = timer
+    }
+
+    private func shouldWake(for event: NSEvent) -> Bool {
+        let elapsed = ProcessInfo.processInfo.systemUptime - blankTimestamp
         if event.type == .mouseMoved || event.type == .leftMouseDragged {
+            // Ignore trailing mouse glide until mouse has settled stationary, then require >= 38pt intentional sweep!
+            guard isMouseWakeArmed else { return false }
             let cur = NSEvent.mouseLocation
             let dist = hypot(cur.x - initialMouseLoc.x, cur.y - initialMouseLoc.y)
-            return dist > 8.0
+            return dist >= 38.0
         }
-        return true
+        // Intentional keypress or mouse button click wakes immediately after 0.55s click-release guard
+        return elapsed > 0.55
     }
 
     private func restoreSavedBrightness() {

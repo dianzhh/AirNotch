@@ -28,6 +28,8 @@ final class AudioDeviceManager: ObservableObject {
     @Published private(set) var outputDevices: [AudioOutputDevice] = []
     @Published private(set) var currentOutputID: AudioDeviceID = 0
     @Published private(set) var currentDevice: AudioOutputDevice?
+    @Published private(set) var currentVolume: Double = 0.5
+    @Published private(set) var isCurrentMuted: Bool = false
 
     var onOutputDeviceChangedPill: ((AudioOutputPillInfo) -> Void)?
 
@@ -35,6 +37,22 @@ final class AudioDeviceManager: ObservableObject {
     private var isStarted = false
     private var lastReportedDeviceID: AudioDeviceID?
     private var suppressNextPill = false
+    private var lastAudibleVolume: Double = 0.45
+    private var watchedVolumeDeviceID: AudioDeviceID = 0
+    private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
+    private var muteListenerBlock: AudioObjectPropertyListenerBlock?
+
+    var volumeSymbolName: String {
+        if isCurrentMuted || currentVolume <= 0.005 {
+            return "speaker.slash.fill"
+        } else if currentVolume < 0.34 {
+            return "speaker.wave.1.fill"
+        } else if currentVolume < 0.67 {
+            return "speaker.wave.2.fill"
+        } else {
+            return "speaker.wave.3.fill"
+        }
+    }
 
     private init() {}
 
@@ -150,6 +168,8 @@ final class AudioDeviceManager: ObservableObject {
         self.currentOutputID = defID
         let active = list.first(where: { $0.id == defID }) ?? list.first
         self.currentDevice = active
+        installPerDeviceVolumeListeners(for: defID)
+        syncCurrentVolumeState()
 
         if emitPillIfChanged,
            AppSettings.shared.enableAudioOutputPill,
@@ -239,6 +259,179 @@ final class AudioDeviceManager: ObservableObject {
         }
         // Fixed-volume digital output (e.g. HDMI without CEC software volume): treat as 100% unmuted unless muted
         return (isMuted ? 0.0 : 1.0, isMuted)
+    }
+
+    func syncCurrentVolumeState() {
+        let devID = currentOutputID != 0 ? currentOutputID : queryDefaultOutputDeviceID()
+        guard devID != 0 else { return }
+        let st = queryVolumeState(for: devID)
+        currentVolume = st.volume
+        isCurrentMuted = st.isMutedOrZero
+        if !st.isMutedOrZero && st.volume > 0.02 {
+            lastAudibleVolume = st.volume
+        }
+    }
+
+    private func installPerDeviceVolumeListeners(for deviceID: AudioDeviceID) {
+        guard deviceID != 0, deviceID != watchedVolumeDeviceID else { return }
+
+        if watchedVolumeDeviceID != 0 {
+            if let vBlock = volumeListenerBlock {
+                var vmvAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(watchedVolumeDeviceID, &vmvAddr, listenerQueue, vBlock)
+            }
+            if let mBlock = muteListenerBlock {
+                var muteAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(watchedVolumeDeviceID, &muteAddr, listenerQueue, mBlock)
+            }
+        }
+
+        watchedVolumeDeviceID = deviceID
+
+        let onPropChange: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.syncCurrentVolumeState()
+            }
+        }
+        volumeListenerBlock = onPropChange
+        muteListenerBlock = onPropChange
+
+        var vmvAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceID, &vmvAddr) {
+            AudioObjectAddPropertyListenerBlock(deviceID, &vmvAddr, listenerQueue, onPropChange)
+        }
+
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(deviceID, &muteAddr) {
+            AudioObjectAddPropertyListenerBlock(deviceID, &muteAddr, listenerQueue, onPropChange)
+        }
+    }
+
+    /// Sets exact output volume (0.0..1.0), automatically handling mute/unmute and live UI state.
+    func setOutputVolume(_ rawTarget: Double, showTopRing: Bool = true) {
+        let devID = currentOutputID != 0 ? currentOutputID : queryDefaultOutputDeviceID()
+        guard devID != 0 else { return }
+
+        let target = min(1.0, max(0.0, rawTarget))
+        let shouldMute = (target <= 0.005)
+        if !shouldMute && target > 0.02 {
+            lastAudibleVolume = target
+        }
+
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &muteAddr) {
+            var muteVal: UInt32 = shouldMute ? 1 : 0
+            let muteSize = UInt32(MemoryLayout<UInt32>.size)
+            AudioObjectSetPropertyData(devID, &muteAddr, 0, nil, muteSize, &muteVal)
+        }
+
+        var rawVol = Float32(target)
+        let volSize = UInt32(MemoryLayout<Float32>.size)
+        var vmvAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var didSet = false
+        if AudioObjectHasProperty(devID, &vmvAddr) {
+            didSet = (AudioObjectSetPropertyData(devID, &vmvAddr, 0, nil, volSize, &rawVol) == noErr)
+        }
+        if !didSet {
+            for ch: UInt32 in [0, 1, 2] {
+                var chAddr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: ch
+                )
+                if AudioObjectHasProperty(devID, &chAddr) {
+                    if AudioObjectSetPropertyData(devID, &chAddr, 0, nil, volSize, &rawVol) == noErr {
+                        didSet = true
+                        if ch == 0 { break }
+                    }
+                }
+            }
+        }
+
+        currentVolume = target
+        isCurrentMuted = shouldMute
+
+        if showTopRing {
+            NotchPanelController.shared.showLiveVolumeRingFeedback(
+                deviceID: devID,
+                icon: currentDevice?.iconName ?? "speaker.wave.2.fill",
+                deviceName: currentDevice?.name ?? "Audio",
+                volumeRatio: target,
+                isMutedOrZero: shouldMute
+            )
+        }
+    }
+
+    /// One-click mute / unmute toggle that remembers and restores the user's last audible volume level.
+    func toggleMute(showTopRing: Bool = true) {
+        syncCurrentVolumeState()
+        if isCurrentMuted || currentVolume <= 0.005 {
+            let restore = max(0.10, lastAudibleVolume)
+            setOutputVolume(restore, showTopRing: showTopRing)
+        } else {
+            if currentVolume > 0.02 {
+                lastAudibleVolume = currentVolume
+            }
+            let devID = currentOutputID != 0 ? currentOutputID : queryDefaultOutputDeviceID()
+            guard devID != 0 else { return }
+
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(devID, &muteAddr) {
+                var muteVal: UInt32 = 1
+                let muteSize = UInt32(MemoryLayout<UInt32>.size)
+                if AudioObjectSetPropertyData(devID, &muteAddr, 0, nil, muteSize, &muteVal) == noErr {
+                    isCurrentMuted = true
+                    if showTopRing {
+                        NotchPanelController.shared.showLiveVolumeRingFeedback(
+                            deviceID: devID,
+                            icon: currentDevice?.iconName ?? "speaker.wave.2.fill",
+                            deviceName: currentDevice?.name ?? "Audio",
+                            volumeRatio: 0.0,
+                            isMutedOrZero: true
+                        )
+                    }
+                    return
+                }
+            }
+            // Fallback for devices without hardware mute flag: drop volume to 0 while keeping lastAudibleVolume
+            setOutputVolume(0.0, showTopRing: showTopRing)
+        }
+    }
+
+    /// Fine-tunes the current default output device's master volume by `delta` (-1.0 .. +1.0) via CoreAudio
+    /// and updates the top-right volume ring indicator in real time.
+    func stepOutputVolume(by delta: Double) {
+        syncCurrentVolumeState()
+        let baseVol = isCurrentMuted ? 0.0 : currentVolume
+        setOutputVolume(baseVol + delta, showTopRing: true)
     }
 
     // MARK: - CoreAudio C Property Helpers

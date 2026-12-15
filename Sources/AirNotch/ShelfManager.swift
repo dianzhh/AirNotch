@@ -6,6 +6,7 @@ struct ShelfItem: Identifiable, Equatable {
     let url: URL
     let name: String
     let icon: NSImage
+    let isManagedCacheFile: Bool
 
     static func == (lhs: ShelfItem, rhs: ShelfItem) -> Bool {
         lhs.id == rhs.id && lhs.url == rhs.url
@@ -24,11 +25,15 @@ final class ShelfManager: ObservableObject {
         return dir
     }()
 
-    private init() {}
+    private init() {
+        purgeOrphanedCacheDirectory()
+    }
 
     @discardableResult
     func addFiles(_ urls: [URL]) -> Int {
+        pruneMissingFiles()
         var added = 0
+        let cachePrefix = dropCacheDir.standardizedFileURL.path
         for rawURL in urls {
             let url = rawURL.standardizedFileURL
             guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { continue }
@@ -36,11 +41,13 @@ final class ShelfManager: ObservableObject {
                 continue
             }
             let thumb = makeThumbnail(for: url)
+            let isManaged = url.path.hasPrefix(cachePrefix)
             let item = ShelfItem(
                 id: UUID(),
                 url: url,
                 name: url.lastPathComponent,
-                icon: thumb
+                icon: thumb,
+                isManagedCacheFile: isManaged
             )
             items.insert(item, at: 0)
             added += 1
@@ -64,7 +71,8 @@ final class ShelfManager: ObservableObject {
            let png = rep.representation(using: .png, properties: [:]) {
             let formatter = DateFormatter()
             formatter.dateFormat = "HHmmss"
-            let filename = "Dropped-\(formatter.string(from: Date())).png"
+            let shortID = UUID().uuidString.prefix(6)
+            let filename = "Dropped-\(formatter.string(from: Date()))-\(shortID).png"
             let dest = dropCacheDir.appendingPathComponent(filename)
             if (try? png.write(to: dest)) != nil {
                 return addFiles([dest]) > 0
@@ -76,10 +84,44 @@ final class ShelfManager: ObservableObject {
 
     func remove(_ item: ShelfItem) {
         items.removeAll { $0.id == item.id }
+        cleanupManagedFileIfNeeded(item)
     }
 
     func clearAll() {
+        let old = items
         items.removeAll()
+        for item in old {
+            cleanupManagedFileIfNeeded(item)
+        }
+        purgeOrphanedCacheDirectory()
+    }
+
+    /// Evicts any staged files that were deleted, renamed, or moved away in Finder so dead links never linger.
+    @discardableResult
+    func pruneMissingFiles() -> Int {
+        let fm = FileManager.default
+        let before = items.count
+        if before == 0 { return 0 }
+        let valid = items.filter { fm.fileExists(atPath: $0.url.path) }
+        if valid.count != before {
+            items = valid
+        }
+        return before - valid.count
+    }
+
+    private func cleanupManagedFileIfNeeded(_ item: ShelfItem) {
+        guard item.isManagedCacheFile else { return }
+        try? FileManager.default.removeItem(at: item.url)
+    }
+
+    private func purgeOrphanedCacheDirectory() {
+        guard let list = try? FileManager.default.contentsOfDirectory(at: dropCacheDir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        let activePaths = Set(items.filter(\.isManagedCacheFile).map { $0.url.standardizedFileURL.path })
+        for url in list where !activePaths.contains(url.standardizedFileURL.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     func revealInFinder(_ item: ShelfItem) {

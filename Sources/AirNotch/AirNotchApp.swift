@@ -5,8 +5,12 @@ import Darwin
 private var gTermSignalSource: DispatchSourceSignal?
 private var gIntSignalSource: DispatchSourceSignal?
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
+    private var caffeinateMenuItem: NSMenuItem?
+    private var timerStatusMenuItem: NSMenuItem?
+    private var timerCancelMenuItem: NSMenuItem?
+    private var timerQuickSubmenuItem: NSMenuItem?
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -35,6 +39,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] show in
                 self?.updateStatusItem(visible: show)
+            }
+            .store(in: &cancellables)
+
+        CaffeinateManager.shared.$isActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                self?.syncCaffeinateMenuState(active: active)
             }
             .store(in: &cancellables)
 
@@ -68,23 +79,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 btn.toolTip = "AirNotch"
             }
             let menu = NSMenu()
+            menu.delegate = self
             menu.addItem(withTitle: "展开刘海面板", action: #selector(menuExpandNotch), keyEquivalent: "")
             menu.addItem(NSMenuItem.separator())
             menu.addItem(withTitle: "一键熄屏（免密秒亮）", action: #selector(menuScreenOffInstant), keyEquivalent: "")
             menu.addItem(withTitle: "系统熄屏（显示器休眠）", action: #selector(menuScreenOffHardware), keyEquivalent: "")
-            menu.addItem(withTitle: "切换防休眠（咖啡因）", action: #selector(menuToggleCaffeinate), keyEquivalent: "")
+
+            let caffItem = NSMenuItem(title: "防休眠（咖啡因）", action: #selector(menuToggleCaffeinate), keyEquivalent: "")
+            caffItem.state = CaffeinateManager.shared.isActive ? .on : .off
+            menu.addItem(caffItem)
+            caffeinateMenuItem = caffItem
+
+            menu.addItem(NSMenuItem.separator())
+
+            let tStatus = NSMenuItem(title: "倒计时运行中", action: #selector(menuTimerPrimaryAction), keyEquivalent: "")
+            tStatus.isHidden = true
+            menu.addItem(tStatus)
+            timerStatusMenuItem = tStatus
+
+            let tCancel = NSMenuItem(title: "取消当前倒计时", action: #selector(menuTimerCancel), keyEquivalent: "")
+            tCancel.isHidden = true
+            menu.addItem(tCancel)
+            timerCancelMenuItem = tCancel
+
+            let quickSub = NSMenu()
+            for mins in [5, 15, 25, 45] {
+                let subItem = NSMenuItem(title: "\(mins) 分钟", action: #selector(menuStartQuickTimer(_:)), keyEquivalent: "")
+                subItem.tag = mins
+                subItem.target = self
+                quickSub.addItem(subItem)
+            }
+            let tQuickParent = NSMenuItem(title: "开启倒计时", action: nil, keyEquivalent: "")
+            tQuickParent.submenu = quickSub
+            menu.addItem(tQuickParent)
+            timerQuickSubmenuItem = tQuickParent
+
             menu.addItem(NSMenuItem.separator())
             menu.addItem(withTitle: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
             menu.addItem(NSMenuItem.separator())
             menu.addItem(withTitle: "退出 AirNotch", action: #selector(menuQuit), keyEquivalent: "q")
-            for mi in menu.items {
+            for mi in menu.items where mi.submenu == nil {
                 mi.target = self
             }
             item.menu = menu
             statusItem = item
+            syncCaffeinateMenuState(active: CaffeinateManager.shared.isActive)
+            syncTimerMenuState()
         } else if let existing = statusItem {
             NSStatusBar.system.removeStatusItem(existing)
             statusItem = nil
+            caffeinateMenuItem = nil
+            timerStatusMenuItem = nil
+            timerCancelMenuItem = nil
+            timerQuickSubmenuItem = nil
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        syncCaffeinateMenuState(active: CaffeinateManager.shared.isActive)
+        syncTimerMenuState()
+    }
+
+    private func syncCaffeinateMenuState(active: Bool) {
+        caffeinateMenuItem?.state = active ? .on : .off
+        if let btn = statusItem?.button {
+            let symbol = active ? "cup.and.saucer.fill" : "rectangle.topthird.inset.filled"
+            let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "AirNotch")
+            img?.isTemplate = true
+            btn.image = img
+            btn.toolTip = active ? "AirNotch（防休眠已开启）" : "AirNotch"
+        }
+    }
+
+    private func syncTimerMenuState() {
+        let tm = QuickTimerManager.shared
+        if tm.isAlerting {
+            timerStatusMenuItem?.title = "🔔 倒计时已到点 \(tm.formattedOvertime)（点击关闭）"
+            timerStatusMenuItem?.isHidden = false
+            timerCancelMenuItem?.isHidden = true
+            timerQuickSubmenuItem?.isHidden = true
+        } else if tm.hasActiveCountdown {
+            let verb = tm.isRunning ? "点击暂停" : "已暂停 · 点击继续"
+            timerStatusMenuItem?.title = "⏱ 倒计时 \(tm.formattedRemaining)（\(verb)）"
+            timerStatusMenuItem?.isHidden = false
+            timerCancelMenuItem?.isHidden = false
+            timerQuickSubmenuItem?.isHidden = true
+        } else {
+            timerStatusMenuItem?.isHidden = true
+            timerCancelMenuItem?.isHidden = true
+            timerQuickSubmenuItem?.isHidden = false
         }
     }
 
@@ -106,6 +189,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CaffeinateManager.shared.toggle()
     }
 
+    @objc private func menuTimerPrimaryAction() {
+        let tm = QuickTimerManager.shared
+        if tm.isAlerting {
+            tm.dismissAlert()
+        } else if tm.hasActiveCountdown {
+            tm.pauseOrResume()
+        }
+    }
+
+    @objc private func menuTimerCancel() {
+        QuickTimerManager.shared.cancel()
+    }
+
+    @objc private func menuStartQuickTimer(_ sender: NSMenuItem) {
+        guard sender.tag > 0 else { return }
+        QuickTimerManager.shared.start(minutes: sender.tag)
+    }
+
     @objc private func menuOpenSettings() {
         SettingsWindowController.shared.show()
     }
@@ -115,6 +216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func installIPCCommandObserver() {
+        #if !DEBUG
+        guard ProcessInfo.processInfo.environment["AIRNOTCH_ENABLE_TEST_IPC"] == "1" else {
+            return
+        }
+        #endif
         DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.dianzh.airnotch.command"),
             object: nil,
@@ -187,6 +293,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             case "audio.test.clear":
                 NotchPanelController.shared.clearAudioConnectionBadge()
+            case "volume.step":
+                if let delta = note.userInfo?["delta"] as? Double {
+                    AudioDeviceManager.shared.stepOutputVolume(by: delta)
+                }
+            case "volume.bar.open":
+                NotchPanelController.shared.isVolumeBarExpanded = true
+            case "volume.bar.close":
+                NotchPanelController.shared.isVolumeBarExpanded = false
+            case "volume.mute.toggle":
+                AudioDeviceManager.shared.toggleMute(showTopRing: true)
+            case "drag.begin":
+                NotchPanelController.shared.beginOutgoingFileDrag()
+            case "drag.end":
+                let delivered = (note.userInfo?["delivered"] as? Bool) ?? true
+                NotchPanelController.shared.endOutgoingFileDrag(delivered: delivered)
             case "caffeinate.on":
                 CaffeinateManager.shared.enable()
             case "caffeinate.off":

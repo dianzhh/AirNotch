@@ -69,10 +69,10 @@ final class MediaManager: ObservableObject {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
+        // Discard stderr to /dev/null so 64KB kernel pipe buffer never fills up and deadlocks MediaBridge
+        proc.standardError = FileHandle.nullDevice
 
         stdinHandle = inPipe.fileHandleForWriting
         stdoutHandle = outPipe.fileHandleForReading

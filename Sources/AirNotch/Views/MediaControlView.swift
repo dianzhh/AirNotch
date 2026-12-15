@@ -63,7 +63,21 @@ struct MediaAndToolsTabView: View {
 
                         Spacer(minLength: 4)
 
-                        // One-Click Audio Output Router (AirPlay / Headphones / Speakers)
+                        // Persistent Volume Status Icon (click to unfold safe Volume Bar; scroll locked until unfolded!)
+                        PersistentVolumeTogglePill(
+                            audioManager: audioOut,
+                            isExpanded: controller.isVolumeBarExpanded,
+                            onToggleExpand: {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                                    controller.isVolumeBarExpanded.toggle()
+                                }
+                            },
+                            onQuickMuteToggle: {
+                                audioOut.toggleMute(showTopRing: true)
+                            }
+                        )
+
+                        // One-Click Audio Output Router (AirPlay / Headphones / Speakers — purely switches device, no accidental scroll!)
                         AudioOutputPopupButton(audioManager: audioOut)
 
                         if !media.appName.isEmpty {
@@ -82,53 +96,68 @@ struct MediaAndToolsTabView: View {
                         .foregroundColor(.white.opacity(0.60))
                         .lineLimit(1)
 
-                    // Progress bar + transport buttons
-                    HStack(spacing: 10) {
-                        if media.duration > 1 {
-                            Text(formatTime(media.displayedElapsed))
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.54))
-
-                            GeometryReader { geo in
-                                let ratio = min(1.0, max(0.0, media.displayedElapsed / max(1.0, media.duration)))
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(Color.white.opacity(0.16))
-                                        .frame(height: 4)
-                                    Capsule()
-                                        .fill(media.hasActiveMedia ? ambientAccent : Color.white.opacity(0.9))
-                                        .frame(width: max(4, geo.size.width * ratio), height: 4)
+                    // Row 3: Either Safe Unfolded Volume Bar (scroll-armed + 1-click mute) OR Playback Progress + Transport
+                    if controller.isVolumeBarExpanded {
+                        ArmedVolumeControlBar(
+                            audioManager: audioOut,
+                            onCollapseBar: {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                    controller.isVolumeBarExpanded = false
                                 }
-                                .frame(maxHeight: .infinity)
-                                .contentShape(Rectangle())
-                                .gesture(
-                                    DragGesture(minimumDistance: 0)
-                                        .onEnded { val in
-                                            let pct = min(1.0, max(0.0, val.location.x / max(1.0, geo.size.width)))
-                                            media.seek(to: pct * media.duration)
-                                        }
-                                )
                             }
-                            .frame(height: 14)
-
-                            Text(formatTime(media.duration))
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.54))
-                        } else {
-                            Spacer(minLength: 0)
-                        }
-
+                        )
+                        .frame(height: 24)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    } else {
                         HStack(spacing: 10) {
-                            transportButton("backward.fill", size: 12) {
-                                controller.commitAnimatedTrackSwipe(isNext: false)
+                            if media.duration > 1 {
+                                Text(formatTime(media.displayedElapsed))
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.54))
+
+                                GeometryReader { geo in
+                                    let ratio = min(1.0, max(0.0, media.displayedElapsed / max(1.0, media.duration)))
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.16))
+                                            .frame(height: 4)
+                                        Capsule()
+                                            .fill(media.hasActiveMedia ? ambientAccent : Color.white.opacity(0.9))
+                                            .frame(width: max(4, geo.size.width * ratio), height: 4)
+                                    }
+                                    .frame(maxHeight: .infinity)
+                                    .contentShape(Rectangle())
+                                    .gesture(
+                                        DragGesture(minimumDistance: 0)
+                                            .onEnded { val in
+                                                let pct = min(1.0, max(0.0, val.location.x / max(1.0, geo.size.width)))
+                                                media.seek(to: pct * media.duration)
+                                            }
+                                    )
+                                }
+                                .frame(height: 14)
+
+                                Text(formatTime(media.duration))
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.54))
+                            } else {
+                                Spacer(minLength: 0)
                             }
-                            transportButton(media.isPlaying ? "pause.fill" : "play.fill", size: 14) {
-                                media.togglePlayPause()
-                            }
-                            transportButton("forward.fill", size: 12) {
-                                controller.commitAnimatedTrackSwipe(isNext: true)
+
+                            HStack(spacing: 10) {
+                                transportButton("backward.fill", size: 12) {
+                                    controller.commitAnimatedTrackSwipe(isNext: false)
+                                }
+                                transportButton(media.isPlaying ? "pause.fill" : "play.fill", size: 14) {
+                                    media.togglePlayPause()
+                                }
+                                transportButton("forward.fill", size: 12) {
+                                    controller.commitAnimatedTrackSwipe(isNext: true)
+                                }
                             }
                         }
+                        .frame(height: 24)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 }
             }
@@ -448,7 +477,180 @@ private struct AudioOutputPopupButton: View {
         .background(Color.cyan.opacity(0.14))
         .clipShape(Capsule())
         .overlay(AudioOutputMenuTriggerRepresentable(audioManager: audioManager))
-        .help("当前输出：\(name)（点击切换耳机 / 扬声器）")
+        .help("当前输出设备：\(name)（点击切换耳机 / 扬声器）")
+    }
+}
+
+// MARK: - Safe Persistent Volume Icon & Click-to-Expand Armed Volume Bar
+
+private struct PersistentVolumeTogglePill: View {
+    @ObservedObject var audioManager: AudioDeviceManager
+    let isExpanded: Bool
+    let onToggleExpand: () -> Void
+    let onQuickMuteToggle: () -> Void
+
+    var body: some View {
+        let muted = audioManager.isCurrentMuted || audioManager.currentVolume <= 0.005
+        let pct = muted ? 0 : Int(round(audioManager.currentVolume * 100.0))
+        let fgColor: Color = muted ? .orange : (isExpanded ? BatteryTierColor.green : .white.opacity(0.88))
+        let bgColor: Color = muted
+            ? Color.orange.opacity(isExpanded ? 0.26 : 0.16)
+            : (isExpanded ? BatteryTierColor.green.opacity(0.20) : Color.white.opacity(0.11))
+
+        DualClickArea(
+            onLeftClick: onToggleExpand,
+            onRightClick: onQuickMuteToggle
+        ) {
+            HStack(spacing: 3.5) {
+                Image(systemName: audioManager.volumeSymbolName)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(muted ? "静音" : "\(pct)%")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundColor(fgColor)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 3)
+            .background(
+                ZStack {
+                    Capsule(style: .circular)
+                        .fill(bgColor)
+                    if isExpanded {
+                        Capsule(style: .circular)
+                            .inset(by: 0.6)
+                            .stroke(
+                                muted ? Color.orange.opacity(0.60) : BatteryTierColor.green.opacity(0.60),
+                                lineWidth: 0.9
+                            )
+                    }
+                }
+            )
+        }
+        .help("左键：展开/收起音量条（展开后支持滚轮调音）｜右键：一键静音/恢复")
+    }
+}
+
+private struct ArmedVolumeControlBar: View {
+    @ObservedObject var audioManager: AudioDeviceManager
+    let onCollapseBar: () -> Void
+
+    var body: some View {
+        let muted = audioManager.isCurrentMuted || audioManager.currentVolume <= 0.005
+        let effectiveRatio = muted ? 0.0 : min(1.0, max(0.0, audioManager.currentVolume))
+        let pctText = muted ? "静音" : "\(Int(round(effectiveRatio * 100.0)))%"
+        let barColor = muted ? Color.orange : BatteryTierColor.green
+
+        HStack(spacing: 8) {
+            // 1. One-Click Mute / Unmute Button
+            Button {
+                audioManager.toggleMute(showTopRing: true)
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 10.5, weight: .bold))
+                    Text(muted ? "取消静音" : "静音")
+                        .font(.system(size: 10, weight: .semibold))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundColor(muted ? .black : .white.opacity(0.9))
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(muted ? Color.orange : Color.white.opacity(0.13))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("一键切换静音 / 恢复上次音量")
+
+            // 2. Interactive Click / Drag / Scroll Volume Slider Track
+            GeometryReader { geo in
+                let w = max(12.0, geo.size.width)
+                let fillW = max(6.0, w * effectiveRatio)
+                let knobX = min(w - 5.5, max(5.5, w * effectiveRatio))
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.16))
+                        .frame(height: 5)
+
+                    if !muted && effectiveRatio > 0.005 {
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: fillW, height: 5)
+                    }
+
+                    Circle()
+                        .fill(muted ? Color.orange : Color.white)
+                        .frame(width: 11, height: 11)
+                        .shadow(color: Color.black.opacity(0.35), radius: 1.5, x: 0, y: 1)
+                        .position(x: muted ? 5.5 : knobX, y: geo.size.height / 2.0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(
+                    ArmedVolumeSliderScrubberRepresentable(audioManager: audioManager)
+                )
+            }
+            .frame(height: 18)
+
+            // 3. Live Percentage Readout
+            Text(pctText)
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundColor(muted ? .orange : barColor)
+                .frame(width: 34, alignment: .trailing)
+
+            // 4. Disarm / Fold Back Button
+            Button(action: onCollapseBar) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 20, height: 20)
+                    .background(Color.white.opacity(0.13))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("收起音量条并重新锁定滚轮防误触")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.white.opacity(0.05))
+        .clipShape(Capsule())
+    }
+}
+
+private struct ArmedVolumeSliderScrubberRepresentable: NSViewRepresentable {
+    let audioManager: AudioDeviceManager
+
+    func makeNSView(context: Context) -> ArmedVolumeSliderNSView {
+        let v = ArmedVolumeSliderNSView()
+        v.audioManager = audioManager
+        return v
+    }
+
+    func updateNSView(_ nsView: ArmedVolumeSliderNSView, context: Context) {
+        nsView.audioManager = audioManager
+    }
+}
+
+private final class ArmedVolumeSliderNSView: NSView {
+    var audioManager: AudioDeviceManager?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        scrub(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        scrub(with: event)
+    }
+
+    private func scrub(with event: NSEvent) {
+        guard bounds.width > 1 else { return }
+        let loc = convert(event.locationInWindow, from: nil)
+        let ratio = min(1.0, max(0.0, Double(loc.x / bounds.width)))
+        audioManager?.setOutputVolume(ratio, showTopRing: true)
     }
 }
 

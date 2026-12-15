@@ -18,7 +18,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 486, height: 830),
+            contentRect: NSRect(x: 0, y: 0, width: 486, height: 860),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -166,6 +166,7 @@ private struct SettingsFormView: View {
                         Toggle("下载目录（~/Downloads）新文件完成时弹出直拖卡片", isOn: $settings.enableDownloadPill)
                         Toggle("插拔电源或电量低于 20% 时弹出状态胶囊", isOn: $settings.enablePowerPill)
                         Toggle("启用刘海触控板双指手势（卡片滑动切歌、上推收起）", isOn: $settings.enableTrackpadGestures)
+                        Toggle("全屏应用 / 全屏看视频时免打扰（暂停弹窗与边缘展开）", isOn: $settings.suppressInFullscreen)
 
                         Divider()
 
@@ -237,7 +238,7 @@ private struct SettingsFormView: View {
             }
             .padding(18)
         }
-        .frame(width: 486, height: 830)
+        .frame(width: 486, height: 860)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }

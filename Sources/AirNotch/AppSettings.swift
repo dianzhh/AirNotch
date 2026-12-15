@@ -84,6 +84,12 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var suppressInFullscreen: Bool {
+        didSet {
+            defaults.set(suppressInFullscreen, forKey: "suppressInFullscreen")
+        }
+    }
+
     /// false = Mode A (backlight 0.0, instant wake without triggering immediate lock screen)
     /// true  = Mode B (hardware display sleep via IODisplayWrangler, follows system lock policy)
     @Published var screenOffUseSystemSleep: Bool {
@@ -121,6 +127,7 @@ final class AppSettings: ObservableObject {
             "enableTrackpadGestures": true,
             "detachedBubbleOnLeft": false,
             "swapCompactWings": false,
+            "suppressInFullscreen": false,
             "screenOffUseSystemSleep": false,
             "showMenuBarIcon": true
         ])
@@ -140,6 +147,7 @@ final class AppSettings: ObservableObject {
         self.enableTrackpadGestures = defaults.bool(forKey: "enableTrackpadGestures")
         self.detachedBubbleOnLeft = defaults.bool(forKey: "detachedBubbleOnLeft")
         self.swapCompactWings = defaults.bool(forKey: "swapCompactWings")
+        self.suppressInFullscreen = defaults.bool(forKey: "suppressInFullscreen")
         self.screenOffUseSystemSleep = defaults.bool(forKey: "screenOffUseSystemSleep")
         self.showMenuBarIcon = defaults.bool(forKey: "showMenuBarIcon")
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)

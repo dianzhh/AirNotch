@@ -47,6 +47,7 @@ private final class NotchTrackingHostView: NSView {
     var onMouseEnter: (() -> Void)?
     var onMouseExit: (() -> Void)?
     var onTapCollapsedMainNotch: (() -> Void)?
+    var onRightClickCollapsedMainNotch: (() -> Void)?
     var onHorizontalDragProgress: ((CGFloat) -> Void)?
     var onHorizontalDragCancel: (() -> Void)?
     var onHorizontalSwipe: ((Bool) -> Void)? // true = next, false = prev
@@ -57,6 +58,8 @@ private final class NotchTrackingHostView: NSView {
     var shouldAssumeInsideProvider: (() -> Bool)?
     var activeMainShellSizeProvider: (() -> NSSize)?
     var canHorizontalSwipeProvider: (() -> Bool)?
+    var isVolumeBarArmedProvider: (() -> Bool)?
+    var onArmedVolumeScroll: ((Double) -> Void)?
 
     private var trackingAreaRef: NSTrackingArea?
     private var scrollAccX: CGFloat = 0
@@ -126,13 +129,38 @@ private final class NotchTrackingHostView: NSView {
         let loc = convert(event.locationInWindow, from: nil)
         let r = mainShellRect().insetBy(dx: -1, dy: -2)
         if isCollapsedProvider?() == true && r.contains(loc) {
-            onTapCollapsedMainNotch?()
+            if event.modifierFlags.contains(.control) {
+                onRightClickCollapsedMainNotch?()
+            } else {
+                onTapCollapsedMainNotch?()
+            }
         } else {
             super.mouseDown(with: event)
         }
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        let loc = convert(event.locationInWindow, from: nil)
+        let r = mainShellRect().insetBy(dx: -1, dy: -2)
+        if isCollapsedProvider?() == true && r.contains(loc) {
+            onRightClickCollapsedMainNotch?()
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
+        if isVolumeBarArmedProvider?() == true {
+            if event.momentumPhase != [] { return }
+            let rawY = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
+            let stepScale: CGFloat = event.hasPreciseScrollingDeltas ? 0.0045 : 0.04
+            let delta = Double(rawY * stepScale)
+            if abs(delta) > 0.001 {
+                onArmedVolumeScroll?(delta)
+            }
+            return
+        }
+
         guard AppSettings.shared.enableTrackpadGestures else {
             super.scrollWheel(with: event)
             return
@@ -233,7 +261,10 @@ final class NotchPanelController: ObservableObject {
     /// In-place 3D flipping circular audio device badge replacing the audio wave slot
     @Published var activeAudioBadge: AudioOutputPillInfo? = nil
     @Published var audioBadgeFlipAngle: Double = 0.0
+    /// Safe click-to-arm inline volume bar state (always resets to false on collapse to prevent accidental volume blasts)
+    @Published var isVolumeBarExpanded: Bool = false
     var isMenuPopupOpen: Bool = false
+    var isOutgoingFileDragActive: Bool = false
 
     private var audioBadgeFlipWorkItem: DispatchWorkItem?
     private var audioBadgeDismissWorkItem: DispatchWorkItem?
@@ -337,6 +368,7 @@ final class NotchPanelController: ObservableObject {
         )
         p.isFloatingPanel = true
         p.isOpaque = false
+        p.appearance = NSAppearance(named: .darkAqua)
         p.titleVisibility = .hidden
         p.titlebarAppearsTransparent = true
         p.backgroundColor = .clear
@@ -388,10 +420,17 @@ final class NotchPanelController: ObservableObject {
         }
         container.canHorizontalSwipeProvider = { [weak self] in
             guard let self = self else { return false }
-            if self.state == .expanded && self.activeTab == .shelf {
+            if self.state == .expanded && (self.activeTab == .shelf || self.isVolumeBarExpanded) {
                 return false
             }
             return MediaManager.shared.hasActiveMedia
+        }
+        container.isVolumeBarArmedProvider = { [weak self] in
+            guard let self = self else { return false }
+            return self.state == .expanded && self.activeTab == .media && self.isVolumeBarExpanded
+        }
+        container.onArmedVolumeScroll = { delta in
+            AudioDeviceManager.shared.stepOutputVolume(by: delta)
         }
         container.onHorizontalDragProgress = { [weak self] rawDX in
             self?.updateCardDragProgress(rawDX)
@@ -410,6 +449,18 @@ final class NotchPanelController: ObservableObject {
         }
         container.onTapCollapsedMainNotch = { [weak self] in
             self?.expandImmediately()
+        }
+        container.onRightClickCollapsedMainNotch = { [weak self] in
+            guard let self = self else { return }
+            if MediaManager.shared.hasActiveMedia {
+                // Blind quick play/pause without expanding the full dashboard!
+                self.hoverExpandWorkItem?.cancel()
+                self.hoverExpandWorkItem = nil
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                MediaManager.shared.togglePlayPause()
+            } else {
+                self.expandImmediately()
+            }
         }
         container.onMouseEnter = { [weak self] in
             self?.handleMouseEntered()
@@ -463,6 +514,8 @@ final class NotchPanelController: ObservableObject {
         if let tab = tab {
             activeTab = tab
         }
+        ShelfManager.shared.pruneMissingFiles()
+        AudioDeviceManager.shared.syncCurrentVolumeState()
 
         guard let metrics = NotchGeometry.currentMetrics(), panel != nil else { return }
         let canvasSize = NSSize(
@@ -505,6 +558,7 @@ final class NotchPanelController: ObservableObject {
         withAnimation(.easeOut(duration: 0.11)) {
             showExpandedInnerContent = false
             showCardInnerContent = false
+            isVolumeBarExpanded = false
         }
         withAnimation(.spring(response: 0.34, dampingFraction: 0.90, blendDuration: 0)) {
             isHovering = false
@@ -560,7 +614,7 @@ final class NotchPanelController: ObservableObject {
             guard let self = self, case .interactiveCard(let kind) = self.state else { return }
             // Never auto-dismiss timer alert while ringing, and pause download auto-dismiss while cursor hovers on card!
             if kind == .timerAlert { return }
-            if self.isCursorInsideActiveHitArea() {
+            if self.isOutgoingFileDragActive || self.isCursorInsideActiveHitArea() {
                 self.scheduleCardAutoDismiss(after: 2.0)
                 return
             }
@@ -572,6 +626,9 @@ final class NotchPanelController: ObservableObject {
 
     func showSneakPeek(_ kind: SneakPeekKind, duration: TimeInterval = 2.5) {
         guard state == .collapsed || isSneakPeekState else { return }
+        if AppSettings.shared.suppressInFullscreen && NotchGeometry.isTargetScreenInFullscreen() {
+            return
+        }
         frameShrinkWorkItem?.cancel()
         sneakPeekDismissWorkItem?.cancel()
 
@@ -669,6 +726,9 @@ final class NotchPanelController: ObservableObject {
         exitCollapseWorkItem = nil
         // Do not auto-override an interactive timer alert or download card on hover
         guard state == .collapsed || isSneakPeekState else { return }
+        if AppSettings.shared.suppressInFullscreen && NotchGeometry.isTargetScreenInFullscreen() {
+            return
+        }
 
         let wasHovering = isHovering
         // MUST resize & flush hosting layout BEFORE opening SwiftUI's spring animation transaction!
@@ -719,7 +779,7 @@ final class NotchPanelController: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.exitCollapseWorkItem = nil
-            if self.isMenuPopupOpen {
+            if self.isMenuPopupOpen || self.isOutgoingFileDragActive {
                 self.scheduleExitWatchdog(after: 0.25)
                 return
             }
@@ -894,6 +954,9 @@ final class NotchPanelController: ObservableObject {
         }
 
         DownloadsMonitor.shared.onNewDownloadCompleted = { [weak self] fileInfo in
+            if AppSettings.shared.suppressInFullscreen && NotchGeometry.isTargetScreenInFullscreen() {
+                return
+            }
             self?.showInteractiveCard(.downloadComplete(fileInfo), autoDismissAfter: 6.0)
         }
     }
@@ -936,6 +999,9 @@ final class NotchPanelController: ObservableObject {
         initialFlipAngle: Double = 0.0,
         autoFlipAndDismiss: Bool = true
     ) {
+        if autoFlipAndDismiss && state == .collapsed && AppSettings.shared.suppressInFullscreen && NotchGeometry.isTargetScreenInFullscreen() {
+            return
+        }
         audioBadgeFlipWorkItem?.cancel()
         audioBadgeDismissWorkItem?.cancel()
         frameShrinkWorkItem?.cancel()
@@ -993,6 +1059,59 @@ final class NotchPanelController: ObservableObject {
         }
         if state == .collapsed && !isHovering {
             schedulePhysicalWindowShrink(after: 0.34)
+        }
+    }
+
+    /// Shows the Stage-2 Volume Ring (180° face) immediately during scroll-wheel volume adjustment on `[🔊 ⌄]`.
+    func showLiveVolumeRingFeedback(
+        deviceID: UInt32,
+        icon: String,
+        deviceName: String,
+        volumeRatio: Double,
+        isMutedOrZero: Bool
+    ) {
+        audioBadgeFlipWorkItem?.cancel()
+        audioBadgeDismissWorkItem?.cancel()
+
+        audioBadgeFlipAngle = 180.0
+        activeAudioBadge = AudioOutputPillInfo(
+            deviceID: deviceID,
+            icon: icon,
+            deviceName: deviceName,
+            batteryRatio: 1.0,
+            volumeRatio: volumeRatio,
+            isMutedOrZeroVolume: isMutedOrZero
+        )
+
+        let dismissWork = DispatchWorkItem { [weak self] in
+            self?.clearAudioConnectionBadge()
+        }
+        audioBadgeDismissWorkItem = dismissWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.15, execute: dismissWork)
+    }
+
+    // MARK: - Outgoing File Drag Session Lock (Hold Steady Mid-Drag, Auto-Collapse On Drop)
+
+    func beginOutgoingFileDrag() {
+        isOutgoingFileDragActive = true
+        exitCollapseWorkItem?.cancel()
+        exitCollapseWorkItem = nil
+        cardAutoDismissWorkItem?.cancel()
+        cardAutoDismissWorkItem = nil
+    }
+
+    func endOutgoingFileDrag(delivered: Bool) {
+        isOutgoingFileDragActive = false
+        if case .interactiveCard(.downloadComplete) = state {
+            if delivered || !isCursorInsideActiveHitArea() {
+                collapseImmediately()
+            } else {
+                scheduleCardAutoDismiss(after: 3.0)
+            }
+            return
+        }
+        if state == .expanded && !isCursorInsideActiveHitArea() {
+            scheduleExitWatchdog(after: 0.18)
         }
     }
 
